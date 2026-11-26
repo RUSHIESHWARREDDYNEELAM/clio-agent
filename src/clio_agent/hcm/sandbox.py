@@ -41,12 +41,16 @@ class Sandbox:
         *,
         output_chars: int = OUTPUT_CHARS,
         on_step: Callable[[str, str], None] | None = None,
+        prelude: str = "",
     ) -> None:
         self.input_name = input_name
         self._value = value
         self._functions = dict(functions)
         self.output_chars = output_chars
         self._on_step = on_step
+        #: Code run once at start (and after a restart) before the model's first step,
+        #: such as the input-splitting helpers of :mod:`clio_agent.hcm.split`.
+        self._prelude = prelude
         self.restarts = 0
         self._exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"hcm-repl-{input_name}")
         self._start()
@@ -56,6 +60,8 @@ class Sandbox:
 
         self._interp = PythonInterpreter(tools=self._functions)
         self._run("", {self.input_name: self._value})
+        if self._prelude:
+            self._run(self._prelude)
 
     def _run(self, code: str, variables: dict[str, Any] | None = None) -> Any:
         context = contextvars.copy_context()

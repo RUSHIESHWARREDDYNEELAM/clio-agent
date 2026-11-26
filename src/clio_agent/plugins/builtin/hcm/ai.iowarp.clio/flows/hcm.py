@@ -15,7 +15,7 @@ import json
 import threading
 from typing import Any
 
-from clio_agent.hcm import store
+from clio_agent.hcm import split, store
 from clio_agent.hcm.agent import plain_call, run_agent
 from clio_agent.sdk import Flow
 
@@ -26,7 +26,8 @@ CHILD_KEY = "hcm_child"
 class HCM(Flow):
     """Recursive agents that keep the input in a Python sandbox and split it over children.
 
-    Options: ``max_iters`` (steps per agent) and ``llm_query_model`` (a cheaper model of
+    Options: ``max_iters`` (steps per agent), ``chunk_chars`` (text chunk size, 8,000) and
+    ``llm_query_model`` (a cheaper model of
     the same account for ``llm_query``; empty uses the run's model).
     """
 
@@ -34,25 +35,34 @@ class HCM(Flow):
     description = (
         "Hierarchical context management: the input stays in a Python sandbox as a "
         "variable, and the agent splits it across child agents it starts from code. "
-        "Use for inputs too long to read at once. Options: max_iters, llm_query_model."
+        "Use for inputs too long to read at once. Options: max_iters, chunk_chars, llm_query_model."
     )
     shape = """railroad-beta
 hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")), terminal("answer"));"""
     max_iters: int = 20
     llm_query_model: str = ""
+    #: Characters per text chunk (design doc: 8,000); smaller only for tests.
+    chunk_chars: int = split.CHUNK_CHARS
 
     async def forward(self, task: Any, ctx: Any) -> Any:
         spec = _child_spec(task)
         if spec is None:
             # The root: the whole prompt stays in the sandbox; the task only points at it.
             run_id, path, input_name = str(ctx.run_id), "root", "context"
-            value: Any = _as_text(task)
+            text = _as_text(task)
+            store.put("input", run_id, path, text)
+            # A tree or graph given as JSON becomes that object; anything else stays text.
+            value: Any = split.parse_root_input(text)
             question = "Answer the question asked in `context`."
-            store.put("input", run_id, path, value)
+            can_delegate = True
         else:
             run_id, path, input_name = spec["run"], spec["path"], "data"
             value = json.loads(store.load(spec["data_ref"], run_id))
             question = spec["task"]
+            # Text children and graph nodes stay where they are; a tree node goes on
+            # down unless it is a leaf (design doc: "When recursion stops").
+            can_delegate = split.may_create_children(value)
+        rules = split.ChildRules(value)
         loop = asyncio.get_running_loop()
         children = _Counter()
         queries = _Counter()
@@ -73,6 +83,9 @@ hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")),
             return {"answer": _answer(result)}
 
         def rlm_query(task: str, data: Any = None) -> dict[str, Any]:
+            if not can_delegate:
+                raise ValueError("this agent does not create children; answer from your own data")
+            rules.check(data)  # shrink rule; no graph node twice
             child_path = f"{path}/c{children.next()}"
             data_ref = store.put("data", run_id, child_path, json.dumps(data, ensure_ascii=False))
             future = asyncio.run_coroutine_threadsafe(
@@ -111,9 +124,10 @@ hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")),
                 input_name=input_name,
                 value=value,
                 functions=functions,
-                can_delegate=True,
+                can_delegate=can_delegate,
                 max_iters=int(self.max_iters),
                 model_calls=model_calls,
+                chunk_chars=int(self.chunk_chars),
             ),
         )
         store.put("transcript", run_id, path, run.transcript())

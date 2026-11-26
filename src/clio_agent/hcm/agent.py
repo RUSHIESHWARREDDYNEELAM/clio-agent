@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+from clio_agent.hcm import split
 from clio_agent.hcm.prompts import SUBCALL_INSTRUCTIONS, agent_instructions
 from clio_agent.hcm.sandbox import OUTPUT_CHARS, Sandbox
 
@@ -101,18 +102,24 @@ def run_agent(
     max_iters: int = 20,
     output_chars: int = OUTPUT_CHARS,
     model_calls: list[dict[str, str]] | None = None,
+    chunk_chars: int = split.CHUNK_CHARS,
 ) -> AgentRun:
     """Run one agent to its ``submit`` and return what it did.
 
     ``model_calls`` is the list the agent's ``llm_query`` appends to; each step of the
-    transcript gets the calls its code made.
+    transcript gets the calls its code made. ``chunk_chars`` is the text chunk size the
+    instructions name (design doc: 8,000).
     """
     import dspy  # noqa: PLC0415
 
     from clio_agent.gact.agents.clio_react import ClioReAct  # noqa: PLC0415
 
     instructions = agent_instructions(
-        input_name, can_delegate=can_delegate, output_chars=output_chars
+        input_name,
+        can_delegate=can_delegate,
+        output_chars=output_chars,
+        kind=split.kind_of(value),
+        chunk_chars=chunk_chars,
     )
     run = AgentRun(path=path, task=task, instructions=instructions)
     calls = model_calls if model_calls is not None else []
@@ -123,7 +130,14 @@ def run_agent(
         run.steps.append({"code": code, "output": out, "calls": list(calls[seen:])})
         seen = len(calls)
 
-    sandbox = Sandbox(input_name, value, functions, output_chars=output_chars, on_step=on_step)
+    sandbox = Sandbox(
+        input_name,
+        value,
+        functions,
+        output_chars=output_chars,
+        on_step=on_step,
+        prelude=split.SANDBOX_HELPERS,
+    )
     try:
         signature = dspy.Signature("question -> answer", instructions=instructions)
         tools = [dspy.Tool(sandbox.python_tool(), name="python")]

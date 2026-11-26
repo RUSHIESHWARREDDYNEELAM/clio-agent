@@ -215,6 +215,7 @@ shown.
    a change to the doc.
 6. **Number of questions for Monday (step 7).** 10 first, 50 later, as Jaime suggested?
 7. **API key (step 6).** The runs need a model key; it was removed from your shell today.
+8. **Who divides text (step 3). Decided 2026-11-25:** left to the model, as in the RLM paper. The prompt offers `chunks()` and `rlm_query`, but nothing forces a split; the code only enforces the stop rules. In a live test the root answered a 185-character text with code instead of splitting it. To do in the design doc: the Text paragraph says text is always divided; reword it.
 
 ---
 
