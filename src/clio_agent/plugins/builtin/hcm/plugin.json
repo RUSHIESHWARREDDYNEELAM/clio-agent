@@ -1,0 +1,9 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "hcm",
+  "version": "0.1.0",
+  "description": "Hierarchical context management: recursive agents that keep the input in a Python sandbox and split it across child agents.",
+  "author": {"name": "IoWarp Team"},
+  "license": "BSD-3-Clause",
+  "keywords": ["hcm", "rlm", "recursion", "flows"]
+}
