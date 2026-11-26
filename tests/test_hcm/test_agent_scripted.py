@@ -60,7 +60,7 @@ def _functions(path: str, model_calls: list[dict[str, str]], children: list[Any]
 def test_root_agent_reads_its_input_only_through_code() -> None:
     context = ("lorem ipsum " * 900 + MARKER + " ") * 2  # ~21,700 characters
     script = [
-        calls(("python", {"code": "print(len(context))"})),
+        calls(("python", {"code": "print(len(context))"}), text="My input is not in the prompt."),
         calls(("python", {"code": "print('y' * 9000)"})),
         calls(
             ("python", {"code": "r = llm_query('Is this review positive: great phone'); print(r)"})
@@ -119,6 +119,12 @@ def test_root_agent_reads_its_input_only_through_code() -> None:
     assert "## Step 3: model call 1 on scripted/model" in transcript
     assert "Is this review positive: great phone" in transcript
     assert transcript.rstrip().endswith("## Answer\ndone")
+    # It is the context window: the task, the model's own text, each code step, output.
+    assert "## Task\nAnswer the question asked in `context`." in transcript
+    assert "## Model\nMy input is not in the prompt." in transcript
+    assert "## Step 1: code\nprint(len(context))" in transcript
+    assert f"## Step 1: output\n{len(context)}" in transcript
+    assert "## Tool call: submit" in transcript
     assert model_calls == [
         {
             "model": "scripted/model",

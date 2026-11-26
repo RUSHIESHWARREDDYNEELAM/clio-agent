@@ -61,11 +61,20 @@ def agent_instructions(
     output_chars: int,
     kind: str = "",
     chunk_chars: int = split.CHUNK_CHARS,
+    policy: str = "",
 ) -> str:
+    """The agent's instructions; ``policy`` (P1, P2 or P3) says what comes back with
+    each child's answer, so it only matters for an agent that may create children."""
+    from clio_agent.hcm.policies import RESULT_FIELDS  # noqa: PLC0415
+
     division = DIVISION.get(kind, "") if can_delegate else ""
+    rlm_line = ""
+    if can_delegate:
+        fields = RESULT_FIELDS.get(policy, "")
+        rlm_line = RLM_LINE if not fields else RLM_LINE[:-1] + f" {fields}\n"
     return AGENT_INSTRUCTIONS.format(
         input_name=input_name,
-        rlm_line=RLM_LINE if can_delegate else "",
+        rlm_line=rlm_line,
         chunk_chars=chunk_chars,
         division=division.format(input_name=input_name, chunk_chars=chunk_chars),
         output_chars=f"{output_chars:,}",

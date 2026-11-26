@@ -10,57 +10,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
 from typing import Any
 
 from clio_agent.hcm import split
 from clio_agent.hcm.prompts import SUBCALL_INSTRUCTIONS, agent_instructions
 from clio_agent.hcm.sandbox import OUTPUT_CHARS, Sandbox
-
-
-@dataclass
-class AgentRun:
-    """What one agent did: its instructions, task, every code step and output, and answer."""
-
-    path: str
-    task: str
-    instructions: str = ""
-    #: One entry per ``python`` step: its code, its output, and the model calls its
-    #: code made (``llm_query``: model, prompt, answer).
-    steps: list[dict[str, Any]] = field(default_factory=list)
-    answer: str = ""
-
-    def transcript(self) -> str:
-        """Everything in the agent's context window, as text (design doc: "A transcript")."""
-        lines = [
-            f"# Agent {self.path}",
-            "",
-            "## Instructions",
-            self.instructions,
-            "",
-            "## Task",
-            self.task,
-        ]
-        for n, step in enumerate(self.steps, 1):
-            lines += [
-                "",
-                f"## Step {n}: code",
-                step["code"],
-                "",
-                f"## Step {n}: output",
-                step["output"],
-            ]
-            for k, call in enumerate(step.get("calls", ()), 1):
-                lines += [
-                    "",
-                    f"## Step {n}: model call {k} on {call['model']}",
-                    "Prompt:",
-                    call["prompt"],
-                    "Answer:",
-                    call["answer"],
-                ]
-        lines += ["", "## Answer", self.answer]
-        return "\n".join(lines)
+from clio_agent.hcm.transcript import AgentRun
 
 
 @contextmanager
@@ -103,12 +58,14 @@ def run_agent(
     output_chars: int = OUTPUT_CHARS,
     model_calls: list[dict[str, str]] | None = None,
     chunk_chars: int = split.CHUNK_CHARS,
+    policy: str = "",
 ) -> AgentRun:
     """Run one agent to its ``submit`` and return what it did.
 
     ``model_calls`` is the list the agent's ``llm_query`` appends to; each step of the
     transcript gets the calls its code made. ``chunk_chars`` is the text chunk size the
-    instructions name (design doc: 8,000).
+    instructions name (design doc: 8,000); ``policy`` says what comes back with each
+    child's answer (:mod:`clio_agent.hcm.policies`).
     """
     import dspy  # noqa: PLC0415
 
@@ -120,6 +77,7 @@ def run_agent(
         output_chars=output_chars,
         kind=split.kind_of(value),
         chunk_chars=chunk_chars,
+        policy=policy,
     )
     run = AgentRun(path=path, task=task, instructions=instructions)
     calls = model_calls if model_calls is not None else []
@@ -142,9 +100,10 @@ def run_agent(
         signature = dspy.Signature("question -> answer", instructions=instructions)
         tools = [dspy.Tool(sandbox.python_tool(), name="python")]
         with fresh_context(scope):
-            run.answer = str(
-                ClioReAct(signature, tools=tools, max_iters=max_iters)(question=task).answer
-            )
+            prediction = ClioReAct(signature, tools=tools, max_iters=max_iters)(question=task)
+        run.answer = str(prediction.answer)
+        # The agent's context window as CLIO holds it: the transcript is rendered from it.
+        run.messages = tuple(getattr(prediction, "messages", None) or ())
     finally:
         sandbox.close()
     return run
