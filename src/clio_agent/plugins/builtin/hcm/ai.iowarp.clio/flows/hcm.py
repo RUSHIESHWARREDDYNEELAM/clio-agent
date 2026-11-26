@@ -17,7 +17,7 @@ import json
 import threading
 from typing import Any
 
-from clio_agent.hcm import policies, split, store
+from clio_agent.hcm import limits, policies, split, store
 from clio_agent.hcm.agent import plain_call, run_agent
 from clio_agent.sdk import Flow
 
@@ -26,7 +26,15 @@ CHILD_KEY = "hcm_child"
 
 #: The options a run passes down to every child (``ctx.call`` on the flow class would
 #: otherwise start each child on the flow's defaults).
-RUN_OPTIONS = ("max_iters", "chunk_chars", "llm_query_model", "policy", "summary_model")
+RUN_OPTIONS = (
+    "max_iters",
+    "chunk_chars",
+    "llm_query_model",
+    "policy",
+    "summary_model",
+    "ask_more_usd",
+    *limits.DEFAULTS,
+)
 
 
 class HCM(Flow):
@@ -54,6 +62,29 @@ hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")),
     chunk_chars: int = split.CHUNK_CHARS
     llm_query_model: str = ""
     summary_model: str = ""
+    #: Run limits (design doc: every limit defaults to 0, unlimited, and can be set).
+    max_depth: int = 0
+    max_wallclock_s: float = 0
+    max_tokens: int = 0
+    max_usd: float = 0
+    max_llm_calls: int = 0
+    max_children: int = 0
+    max_fanout: int = 0
+    #: When max_usd is reached, ask the person whether to add $10 or $5 (a run nobody
+    #: watches, such as the OOLONG runner, sets it False and stops at the limit).
+    ask_more_usd: bool = True
+
+    def limits(self) -> dict[str, int]:
+        """CLIO's own flow limits for this flow, without ``max_depth``.
+
+        CLIO flows read a ``max_depth`` option of their own and count the root flow as
+        depth 1, so ``max_depth=1`` would refuse the root's children. HCM's ``max_depth``
+        counts levels of children below the root (design doc) and is checked by
+        :mod:`clio_agent.hcm.limits`, so CLIO is not asked to check it as well.
+        """
+        flow_limits = super().limits()
+        flow_limits["max_depth"] = 0
+        return flow_limits
 
     async def forward(self, task: Any, ctx: Any) -> Any:
         spec = _child_spec(task)
@@ -61,6 +92,7 @@ hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")),
             # The root: the whole prompt stays in the sandbox; the task only points at it.
             options = {name: getattr(self, name) for name in RUN_OPTIONS}
             run_id, path, input_name = str(ctx.run_id), "root", "context"
+            root_session = _active_session()
             text = _as_text(task)
             store.put("input", run_id, path, text)
             # A tree or graph given as JSON becomes that object; anything else stays text.
@@ -71,6 +103,7 @@ hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")),
             options = {name: getattr(self, name) for name in RUN_OPTIONS}
             options.update(spec.get("options") or {})
             run_id, path, input_name = spec["run"], spec["path"], "data"
+            root_session = str(spec.get("root_session") or "")
             value = json.loads(store.load(spec["data_ref"], run_id))
             question = spec["task"]
             # Text children and graph nodes stay where they are; a tree node goes on
@@ -78,11 +111,44 @@ hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")),
             can_delegate = split.may_create_children(value)
         policy = policies.checked(options["policy"])
         options["policy"] = policy
+        run_limits = limits.checked(options)
+        state = limits.run_state(run_id, max_usd=run_limits["max_usd"])
+        limits.register_live_calls(state, _active_session())
         rules = split.ChildRules(value)
         loop = asyncio.get_running_loop()
         children = _Counter()
         queries = _Counter()
         model_calls: list[dict[str, str]] = []
+        asked = _Counter()
+
+        def spend() -> tuple[int, float]:
+            return limits.run_spend(root_session, state.live)
+
+        def ask_more(usd: float, limit: float) -> float:
+            question = (
+                f"This HCM run has spent {limits.money(usd)}, reaching its limit of "
+                f"{limits.money(limit)}. "
+                "Add more budget to continue?"
+            )
+            future = asyncio.run_coroutine_threadsafe(
+                ctx.ask(
+                    question,
+                    options=limits.ASK_OPTIONS,
+                    reason="the run reached its hidden budget",
+                    key=f"hcm-budget:{path}:{asked.next()}",
+                ),
+                loop,
+            )
+            return limits.more_usd_from_answer(future.result())
+
+        guard = limits.Limits(
+            run_limits,
+            state,
+            depth=path.count("/"),
+            spend=spend,
+            ask=ask_more if bool(options.get("ask_more_usd", True)) else None,
+            next_call_usd=lambda: limits.largest_call_usd(state.live),
+        )
 
         async def start_child(child_task: str, data_ref: str, child_path: str) -> dict[str, Any]:
             child_input = {
@@ -92,6 +158,7 @@ hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")),
                 "task": child_task,
                 "data_ref": data_ref,
                 "options": options,
+                "root_session": root_session,
             }
             result = await ctx.call(
                 type(self), child_input, key=f"hcm:{child_path}", label=child_path
@@ -100,9 +167,7 @@ hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")),
             returned = policies.returned_with_answer(policy, run_id, child_path)
             return {"answer": _answer(result), **returned}
 
-        def rlm_query(task: str, data: Any = None) -> dict[str, Any]:
-            if not can_delegate:
-                raise ValueError("this agent does not create children; answer from your own data")
+        def start_one(task: str, data: Any) -> dict[str, Any]:
             rules.check(data)  # shrink rule; no graph node twice
             child_path = f"{path}/c{children.next()}"
             data_ref = store.put("data", run_id, child_path, json.dumps(data, ensure_ascii=False))
@@ -111,13 +176,25 @@ hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")),
             )
             return future.result()
 
+        def rlm_query(task: str, data: Any = None) -> dict[str, Any]:
+            if not can_delegate:
+                raise ValueError("this agent does not create children; answer from your own data")
+            guard.before_children(1)
+            return start_one(task, data)
+
         def rlm_query_batched(tasks: list, datas: list | None = None) -> list:
+            if not can_delegate:
+                raise ValueError("this agent does not create children; answer from your own data")
             datas = list(datas) if datas is not None else [None] * len(tasks)
-            return [rlm_query(t, d) for t, d in zip(tasks, datas, strict=True)]
+            if len(datas) != len(tasks):
+                raise ValueError("tasks and datas must have the same length")
+            guard.before_children(len(tasks))
+            return [start_one(t, d) for t, d in zip(tasks, datas, strict=True)]
 
         def llm_query(prompt: str) -> str:
             if not prompt:
                 raise ValueError("prompt cannot be empty")
+            guard.before_llm_call()
             scope = f"hcm/{run_id}/{path}/q{queries.next()}"
             answer, used = plain_call(
                 str(prompt), scope=scope, model=str(options["llm_query_model"] or "")
@@ -126,7 +203,15 @@ hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")),
             return answer
 
         def llm_query_batched(prompts: list) -> list:
-            return [llm_query(p) for p in prompts]
+            # A limit reached partway keeps the answers already given; each refused
+            # prompt gets the refusal text in its place.
+            answers: list[str] = []
+            for prompt in prompts:
+                try:
+                    answers.append(llm_query(prompt))
+                except limits.LimitReached as refused:
+                    answers.append(f"[{refused}]")
+            return answers
 
         def load(pointer: str) -> str:
             """P3: read one stored item of this run in full from CLIO Core."""
@@ -161,7 +246,10 @@ hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")),
         store.put("transcript", run_id, path, transcript)
         store.put("result", run_id, path, run.answer)
         summary_model = ""
-        if spec is not None and policy == policies.P2:
+        if spec is not None and policy == policies.P2 and guard.stopped():
+            # A reached limit refuses new model calls, the summary call included.
+            store.put("summary", run_id, path, "(no summary: the run reached its limit)")
+        elif spec is not None and policy == policies.P2:
             # P2: the child's summary is a separate model call, maybe on a cheaper model.
             summary, summary_model = await asyncio.to_thread(
                 contextvars.copy_context().run,
@@ -172,9 +260,16 @@ hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")),
                 ),
             )
             store.put("summary", run_id, path, summary)
+        reached = state.reached
+        if spec is None:  # the root: record the run's limits and let its state go
+            record = {"limits": run_limits, "reached": reached, "usd_added": state.usd_added}
+            store.put("result", run_id, "root#limits", json.dumps(record))
+            limits.forget(run_id)
         return {
             "answer": run.answer,
             "path": path,
+            **({"limit_reached": reached} if reached else {}),
+            **({"usd_added": state.usd_added} if spec is None and state.usd_added else {}),
             "policy": policy,
             "children": children.value,
             "llm_query_models": sorted({call["model"] for call in model_calls}),
@@ -217,3 +312,9 @@ def _answer(result: Any) -> str:
         except (KeyError, TypeError):
             answer = getattr(result, "response_text", "")
     return str(answer or "")
+
+
+def _active_session() -> str:
+    from clio_agent.gact import context as gctx  # noqa: PLC0415
+
+    return str(gctx.active_session_id() or "")

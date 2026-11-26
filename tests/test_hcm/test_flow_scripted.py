@@ -42,8 +42,9 @@ AGENTS = """
 from clio_agent.sdk import Agent, Flow
 
 
-def _agent(agent_id, policy):
+def _agent(agent_id, policy, **extra):
     options = {"policy": policy} if policy else {}
+    options.update(extra)
     if policy == "P2":
         options["summary_model"] = ""
     return type(
@@ -64,6 +65,8 @@ HcmP1 = _agent("hcmp1", "P1")
 HcmP2 = _agent("hcmp2", "P2")
 HcmP3 = _agent("hcmp3", "P3")
 HcmNoPolicy = _agent("hcmnopolicy", "")
+HcmFanout = _agent("hcmfanout", "P1", max_fanout=1)
+HcmP2Limited = _agent("hcmp2limited", "P2", max_llm_calls=1)
 """
 
 PROMPT = "Fruits: apple, banana, cherry. Vegetables: carrot, beet. How many of each?"
@@ -152,7 +155,9 @@ class HcmFlowModule(ScriptedFlowModule):
 
 
 @pytest.fixture
-def hcm_app(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[TestClient, Any]]:
+def hcm_app(
+    request: pytest.FixtureRequest, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple[TestClient, Any]]:
     monkeypatch.chdir(tmp_path)
     custom_marketplace(tmp_path, monkeypatch, agents={"hcm_agents.py": AGENTS})
     from clio_agent.gact.agents import builders
@@ -164,7 +169,8 @@ def hcm_app(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Te
         return HcmFlowModule(agent_def, resolution, no_program)
 
     monkeypatch.setattr(builders, "build_agent_module", build)
-    engine = TaskRoutedEngine(_routes())
+    # A test may give its own scripts (indirect parametrization); the default otherwise.
+    engine = TaskRoutedEngine(getattr(request, "param", None) or _routes())
     lm = dspy.LM(
         MODEL, engine=engine, async_engine=AsyncScriptedEngine(engine), cache=False, num_retries=0
     )
@@ -233,3 +239,54 @@ def test_a_run_without_a_policy_is_refused(hcm_app: tuple[TestClient, Any]) -> N
 
     wait_until(ended, timeout=120)
     assert engine.requests == []  # refused before any model call
+
+
+def test_a_limit_refuses_new_children_and_the_agent_answers_anyway(
+    hcm_app: tuple[TestClient, Any],
+) -> None:
+    client, engine = hcm_app
+    assert "3 fruits and 2 vegetables" in _run(client, "hcmfanout")  # it still answers
+    printed = _tool_results(engine.by_route[ROOT_TASK][1])
+    assert "refused: this call is over your max_fanout limit" in printed
+    assert engine.by_route["count fruits"] == []  # no child was started
+    assert engine.by_route["count vegetables"] == []
+
+
+def _routes_with_two_llm_calls() -> dict[str, list[Reply]]:
+    """The fruit child makes two llm_query calls; with max_llm_calls=1 the second is
+    refused, so the run reaches its limit before the children's P2 summaries."""
+    routes = _routes()
+    routes["count fruits"] = [
+        calls(
+            (
+                "python",
+                {
+                    "code": "a = llm_query('PROMPT-ALPHA count')\n"
+                    "b = llm_query('PROMPT-BETA count')\nprint(a, b)"
+                },
+            )
+        ),
+        calls(("submit", {"answer": "3"})),
+    ]
+    routes["PROMPT-ALPHA"] = [calls(("submit", {"answer": "three"}))]
+    routes["PROMPT-BETA"] = [calls(("submit", {"answer": "never asked"}))]
+    return routes
+
+
+@pytest.mark.parametrize("hcm_app", [_routes_with_two_llm_calls()], indirect=True)
+def test_p2_skips_the_summary_call_once_the_run_reached_a_limit(
+    hcm_app: tuple[TestClient, Any],
+) -> None:
+    client, engine = hcm_app
+    assert "3 fruits and 2 vegetables" in _run(client, "hcmp2limited")
+    # The first llm_query ran; the second was refused by max_llm_calls.
+    assert len(engine.by_route["PROMPT-ALPHA"]) == 1
+    assert engine.by_route["PROMPT-BETA"] == []
+    fruit_output = _tool_results(engine.by_route["count fruits"][1])
+    assert "refused: the run reached its max_llm_calls limit" in fruit_output
+    # No summary call was made: the limit refuses every new model call, the summary
+    # included, and the parent gets a note instead of a summary.
+    assert engine.by_route["Summarize what the agent did"] == []
+    printed = _tool_results(engine.by_route[ROOT_TASK][1])
+    assert "KEYS [['answer', 'summary'], ['answer', 'summary']]" in printed
+    assert "'(no summary: th'" in printed
