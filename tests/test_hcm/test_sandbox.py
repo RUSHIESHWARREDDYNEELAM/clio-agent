@@ -28,7 +28,9 @@ def test_input_is_a_variable_and_host_functions_return_into_the_sandbox() -> Non
 
 def test_output_is_cut_at_the_limit_and_errors_name_the_line() -> None:
     steps: list[tuple[str, str]] = []
-    sandbox = Sandbox("data", "abc", {}, output_chars=100, on_step=lambda c, o: steps.append((c, o)))
+    sandbox = Sandbox(
+        "data", "abc", {}, output_chars=100, on_step=lambda c, o: steps.append((c, o))
+    )
     try:
         out = sandbox.run_code("print('y' * 500)")
         assert out.startswith("y" * 100) and "output cut at 100 of 500 characters" in out

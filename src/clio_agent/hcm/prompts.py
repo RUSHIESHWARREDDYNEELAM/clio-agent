@@ -17,7 +17,7 @@ Rules:
 
 RLM_LINE = (
     "- `rlm_query(task, data)` -> dict: start a child agent with a fresh context; `data` becomes its "
-    "input variable. Returns the child's result (its \"answer\" plus what the system adds). "
+    'input variable. Returns the child\'s result (its "answer" plus what the system adds). '
     "`rlm_query_batched(tasks, datas)` -> list[dict]. Give each child a task it can answer from "
     "its own data alone.\n"
 )

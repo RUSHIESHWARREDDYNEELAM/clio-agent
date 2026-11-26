@@ -1,10 +1,10 @@
 """The ``hcm`` flow: one recursive HCM agent, the root or a child.
 
 The root gets the whole prompt as ``context`` in its sandbox. ``rlm_query(task, data)``
-starts a child as a CLIO child task (``ctx.call`` on this same flow), so every child is
-ordinary CLIO work: shown in the task view, checkpointed, and under the run's limits.
-The child gets ``data`` as its own sandbox variable and returns its answer into the
-parent's sandbox as a Python value.
+stores ``data`` in CLIO Core and starts a child as a CLIO child task (``ctx.call`` on
+this same flow) whose input carries only the task and a pointer to that data, so the
+data never enters any conversation. The child loads it into its own sandbox as
+``data`` and its answer returns into the parent's sandbox as a Python value.
 """
 
 from __future__ import annotations
@@ -26,40 +26,58 @@ CHILD_KEY = "hcm_child"
 class HCM(Flow):
     """Recursive agents that keep the input in a Python sandbox and split it over children.
 
-    Options: ``max_iters`` (steps per agent).
+    Options: ``max_iters`` (steps per agent) and ``llm_query_model`` (a cheaper model of
+    the same account for ``llm_query``; empty uses the run's model).
     """
 
     id = "hcm"
     description = (
         "Hierarchical context management: the input stays in a Python sandbox as a "
         "variable, and the agent splits it across child agents it starts from code. "
-        "Use for inputs too long to read at once. Options: max_iters."
+        "Use for inputs too long to read at once. Options: max_iters, llm_query_model."
     )
     shape = """railroad-beta
 hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")), terminal("answer"));"""
     max_iters: int = 20
+    llm_query_model: str = ""
 
     async def forward(self, task: Any, ctx: Any) -> Any:
         spec = _child_spec(task)
         if spec is None:
-            # The whole prompt stays in the sandbox; the model's task only points at it.
-            path, input_name, value = "root", "context", _as_text(task)
+            # The root: the whole prompt stays in the sandbox; the task only points at it.
+            run_id, path, input_name = str(ctx.run_id), "root", "context"
+            value: Any = _as_text(task)
             question = "Answer the question asked in `context`."
+            store.put("input", run_id, path, value)
         else:
-            path, question, input_name, value = spec["path"], spec["task"], "data", spec["data"]
-        run_id = str(ctx.run_id)
+            run_id, path, input_name = spec["run"], spec["path"], "data"
+            value = json.loads(store.load(spec["data_ref"], run_id))
+            question = spec["task"]
         loop = asyncio.get_running_loop()
-        counter = _Counter()
-        store.put("data" if spec else "input", run_id, path, _as_text(value))
+        children = _Counter()
+        queries = _Counter()
+        model = str(self.llm_query_model or "")
+        model_calls: list[dict[str, str]] = []
 
-        async def start_child(child_task: str, data: Any, child_path: str) -> dict[str, Any]:
-            child_input = {CHILD_KEY: 1, "task": child_task, "data": data, "path": child_path}
-            result = await ctx.call(type(self), child_input, key=f"hcm:{child_path}", label=child_path)
+        async def start_child(child_task: str, data_ref: str, child_path: str) -> dict[str, Any]:
+            child_input = {
+                CHILD_KEY: 1,
+                "run": run_id,
+                "path": child_path,
+                "task": child_task,
+                "data_ref": data_ref,
+            }
+            result = await ctx.call(
+                type(self), child_input, key=f"hcm:{child_path}", label=child_path
+            )
             return {"answer": _answer(result)}
 
         def rlm_query(task: str, data: Any = None) -> dict[str, Any]:
-            child_path = f"{path}/c{counter.next()}"
-            future = asyncio.run_coroutine_threadsafe(start_child(str(task), data, child_path), loop)
+            child_path = f"{path}/c{children.next()}"
+            data_ref = store.put("data", run_id, child_path, json.dumps(data, ensure_ascii=False))
+            future = asyncio.run_coroutine_threadsafe(
+                start_child(str(task), data_ref, child_path), loop
+            )
             return future.result()
 
         def rlm_query_batched(tasks: list, datas: list | None = None) -> list:
@@ -69,7 +87,10 @@ hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")),
         def llm_query(prompt: str) -> str:
             if not prompt:
                 raise ValueError("prompt cannot be empty")
-            return plain_call(str(prompt))
+            scope = f"hcm/{run_id}/{path}/q{queries.next()}"
+            answer, used = plain_call(str(prompt), scope=scope, model=model)
+            model_calls.append({"model": used, "prompt": str(prompt), "answer": answer})
+            return answer
 
         def llm_query_batched(prompts: list) -> list:
             return [llm_query(p) for p in prompts]
@@ -84,6 +105,7 @@ hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")),
         run = await asyncio.to_thread(
             context.run,
             lambda: run_agent(
+                scope=f"hcm/{run_id}/{path}",
                 path=path,
                 task=question,
                 input_name=input_name,
@@ -91,10 +113,17 @@ hcm = sequence(terminal("sandbox: context"), oneOrMore(terminal("child agent")),
                 functions=functions,
                 can_delegate=True,
                 max_iters=int(self.max_iters),
+                model_calls=model_calls,
             ),
         )
+        store.put("transcript", run_id, path, run.transcript())
         store.put("result", run_id, path, run.answer)
-        return {"answer": run.answer, "path": path, "children": counter.value}
+        return {
+            "answer": run.answer,
+            "path": path,
+            "children": children.value,
+            "llm_query_models": sorted({call["model"] for call in model_calls}),
+        }
 
 
 class _Counter:
