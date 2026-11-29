@@ -10,7 +10,14 @@ they come back verbatim. Compaction leaves these injections out of what it summa
 
 from __future__ import annotations
 
+import threading
 from typing import Any
+
+#: Guards the app's quiet-step counts: agents of many sessions count steps at once, each
+#: on its own thread, and the cleanup in :func:`_quiet_steps` walks the whole map. Without
+#: it, a session adding its count during that walk raised "dictionary changed size during
+#: iteration" in the other agent (seen 2026-11-28: 31 HCM agents in 8 runs).
+_COUNTS_LOCK = threading.Lock()
 
 __all__ = [
     "PLAN_STALE_SOURCE",
@@ -64,12 +71,13 @@ def _quiet_steps(app: Any, loop: Any, session_id: str) -> dict[str, int]:
         if counts is None:
             counts = loop._clio_plan_quiet_steps = {}
         return counts
-    counts = getattr(app.state, "plan_quiet_steps", None)
-    if counts is None:
-        counts = app.state.plan_quiet_steps = {}
-    if session_id not in counts:
-        for gone in [sid for sid in counts if app.state.sessions.get(sid) is None]:
-            del counts[gone]
+    with _COUNTS_LOCK:
+        counts = getattr(app.state, "plan_quiet_steps", None)
+        if counts is None:
+            counts = app.state.plan_quiet_steps = {}
+        if session_id not in counts:
+            for gone in [sid for sid in list(counts) if app.state.sessions.get(sid) is None]:
+                counts.pop(gone, None)
     return counts
 
 
@@ -93,15 +101,17 @@ def note_stale_plan(loop: Any, call_names: list[str]) -> None:
     app, session_id = _ctx.active_app(), _ctx.active_session_id() or ""
     counts = _quiet_steps(app, loop, session_id)
     if _WORKING_STATE_WRITES & set(call_names):
-        counts[session_id] = 0
+        with _COUNTS_LOCK:
+            counts[session_id] = 0
         return
     from clio_agent import injections  # noqa: PLC0415
 
-    quiet = counts.get(session_id, 0) + 1
     limit = getattr(loop, "_clio_plan_stale_limit", None)
     if limit is None:  # read once per turn: the loop lives for one turn
         limit = loop._clio_plan_stale_limit = stale_steps()
-    counts[session_id] = quiet
+    with _COUNTS_LOCK:
+        quiet = counts.get(session_id, 0) + 1
+        counts[session_id] = quiet
     if limit <= 0 or quiet < limit:
         return
     session = app.state.sessions.get(session_id) if app is not None and session_id else None
@@ -110,7 +120,8 @@ def note_stale_plan(loop: Any, call_names: list[str]) -> None:
     state = plan_state(session)
     if state.get("status") not in ACTIVE_STATUSES or not state.get("exists"):
         return
-    counts[session_id] = 0
+    with _COUNTS_LOCK:
+        counts[session_id] = 0
     text = injections.render(PLAN_STALE_SOURCE, {"path": state["path"], "steps": quiet})
     if text:
         loop.recorder.injections([(PLAN_STALE_SOURCE, injections.fired(text))])
