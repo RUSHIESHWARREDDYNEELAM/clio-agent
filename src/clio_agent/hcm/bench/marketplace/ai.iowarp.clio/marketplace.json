@@ -1,0 +1,4 @@
+{
+  "name": "hcm-bench",
+  "description": "Agents the HCM benchmark runner starts directly: the hcm flow and the normal-agent baseline."
+}

@@ -42,9 +42,13 @@ class Sandbox:
         output_chars: int = OUTPUT_CHARS,
         on_step: Callable[[str, str], None] | None = None,
         prelude: str = "",
+        extra: dict[str, Any] | None = None,
     ) -> None:
         self.input_name = input_name
         self._value = value
+        #: More variables set next to the input (e.g. ``child_results`` for a root that
+        #: combines what code-split children returned).
+        self._extra = dict(extra or {})
         self._functions = dict(functions)
         self.output_chars = output_chars
         self._on_step = on_step
@@ -59,7 +63,7 @@ class Sandbox:
         from dspy.primitives.python_interpreter import PythonInterpreter  # noqa: PLC0415
 
         self._interp = PythonInterpreter(tools=self._functions)
-        self._run("", {self.input_name: self._value})
+        self._run("", {self.input_name: self._value, **self._extra})
         if self._prelude:
             self._run(self._prelude)
 

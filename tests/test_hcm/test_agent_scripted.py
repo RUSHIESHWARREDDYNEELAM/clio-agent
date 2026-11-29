@@ -177,3 +177,17 @@ def test_each_agent_starts_with_a_fresh_context() -> None:
     second = _text_of(engine.requests[2])
     assert "task 1" in second
     assert "task 0" not in second and "first agent step" not in second
+
+
+def test_llm_query_recovers_after_replies_without_an_answer() -> None:
+    """Two glitched replies (no answer, no submit) used to end the call with no answer;
+    with 4 steps the model still ends through the loop with submit."""
+    from clio_agent.hcm.agent import PLAIN_CALL_STEPS, plain_call
+
+    assert PLAIN_CALL_STEPS == 4
+    glitch = calls(("unknown_tool", {}))  # a step that gives no answer
+    lm, engine = scripted_lm([glitch, glitch, calls(("submit", {"answer": "numeric value"}))])
+    with dspy.context(lm=lm):
+        answer, _ = plain_call("Which label?", scope="hcm/test/root/q0")
+    assert answer == "numeric value"
+    assert len(engine.requests) == 3

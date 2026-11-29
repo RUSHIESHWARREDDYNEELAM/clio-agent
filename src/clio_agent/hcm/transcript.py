@@ -30,6 +30,8 @@ class AgentRun:
     #: The agent's context window as CLIO holds it (ClioReAct's ``messages``).
     messages: Sequence[Any] = ()
     answer: str = ""
+    #: What happened before the agent's own steps (e.g. how code split its input).
+    preface: str = ""
 
     def transcript(self) -> str:
         return render(self)
@@ -37,6 +39,8 @@ class AgentRun:
 
 def render(run: AgentRun) -> str:
     lines = [f"# Agent {run.path}", "", "## Instructions", run.instructions]
+    if run.preface:
+        lines += ["", run.preface]
     if run.messages:
         lines += _from_messages(run)
     else:  # no context window recorded: the steps alone

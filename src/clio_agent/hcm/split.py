@@ -136,3 +136,23 @@ class ChildRules:
                     f"no node twice: node {data.get('id')!r} was already given to a child"
                 )
             self.given_nodes.add(node_id)
+
+
+def root_request(text: str) -> dict[str, Any] | None:
+    """A root input given as ``{"context": str, "question": str, "options": {...}}``
+    (how a benchmark hands HCM one question), or ``None`` for any other input."""
+    stripped = text.strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        value = json.loads(stripped)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if (
+        isinstance(value, dict)
+        and isinstance(value.get("context"), str)
+        and isinstance(value.get("question"), str)
+        and isinstance(value.get("options", {}), dict)
+    ):
+        return value
+    return None

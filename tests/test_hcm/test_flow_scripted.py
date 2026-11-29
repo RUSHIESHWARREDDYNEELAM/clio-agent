@@ -10,7 +10,7 @@ own script whatever order they run in.
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from typing import Any
 
 import dspy
@@ -67,6 +67,8 @@ HcmP3 = _agent("hcmp3", "P3")
 HcmNoPolicy = _agent("hcmnopolicy", "")
 HcmFanout = _agent("hcmfanout", "P1", max_fanout=1)
 HcmP2Limited = _agent("hcmp2limited", "P2", max_llm_calls=1)
+HcmCodeSplit = _agent("hcmcodesplit", "P1", chunk_chars=40)
+HcmCodeSplitP2 = _agent("hcmcodesplitp2", "P2", chunk_chars=40)
 """
 
 PROMPT = "Fruits: apple, banana, cherry. Vegetables: carrot, beet. How many of each?"
@@ -85,9 +87,14 @@ ROOT_CODE = (
 class TaskRoutedEngine(ScriptedEngine):
     """Replies chosen by the agent's task: the first user message of its context."""
 
-    def __init__(self, routes: dict[str, Sequence[Reply]]) -> None:
+    def __init__(self, routes: dict[str, Any]) -> None:
         super().__init__([])
-        self.routes = {key: list(script) for key, script in routes.items()}
+        # A route is a list of replies in order, or a function of the request (for
+        # children that share one task and run in parallel: the reply then depends on
+        # what that child's own code printed, not on arrival order).
+        self.routes = {
+            key: script if callable(script) else list(script) for key, script in routes.items()
+        }
         self.by_route: dict[str, list[Request]] = {key: [] for key in routes}
         self._route_lock = threading.Lock()
 
@@ -109,7 +116,12 @@ class TaskRoutedEngine(ScriptedEngine):
             seen.append(request)
             index = len(seen) - 1
         script = self.routes[route]
-        reply = script[index % len(script)] if route.startswith("Summarize") else script[index]
+        if callable(script):
+            reply = script(request)
+        elif route.startswith("Summarize"):
+            reply = script[index % len(script)]
+        else:
+            reply = script[index]
         return _reply(request, reply, f"{route[:8].replace(' ', '_')}_{index}")
 
 
@@ -284,9 +296,107 @@ def test_p2_skips_the_summary_call_once_the_run_reached_a_limit(
     assert engine.by_route["PROMPT-BETA"] == []
     fruit_output = _tool_results(engine.by_route["count fruits"][1])
     assert "refused: the run reached its max_llm_calls limit" in fruit_output
-    # No summary call was made: the limit refuses every new model call, the summary
-    # included, and the parent gets a note instead of a summary.
-    assert engine.by_route["Summarize what the agent did"] == []
+    # The fruit child ended after the run reached the limit, so its summary call was not
+    # made: the limit refuses every new model call, the summary included, and the parent
+    # gets a note instead. (The children run in parallel: the vegetable child may end,
+    # and be summarized, before the limit is reached; under load it sometimes does.)
+    summaries = engine.by_route["Summarize what the agent did"]
+    assert len(summaries) <= 1
+    assert all("count vegetables" in TaskRoutedEngine.task_of(r) for r in summaries)
     printed = _tool_results(engine.by_route[ROOT_TASK][1])
     assert "KEYS [['answer', 'summary'], ['answer', 'summary']]" in printed
-    assert "'(no summary: th'" in printed
+    assert "EXTRA ['(no summary: th'" in printed  # the fruit child, first in order
+
+
+def _piece_child(request: Request) -> Reply:
+    """A code-split child: print its piece, then answer with what it printed."""
+    printed = _tool_results(request)
+    if not printed:
+        return calls(("python", {"code": "print(repr(data))"}))
+    return calls(("submit", {"answer": printed}))
+
+
+def _routes_for_code_split() -> dict[str, Any]:
+    """Code splits the 74-character prompt into 2 pieces of up to 40 characters."""
+    return {
+        # The one model call that writes the task every piece's child gets.
+        "A long text has been split into": [
+            calls(("submit", {"answer": "Count the items in your piece."}))
+        ],
+        # The root, after code split its input: it combines child_results (matched
+        # before the children: its task quotes the child task).
+        "was split by code": [
+            calls(("python", {"code": "print([r['answer'] for r in child_results])"})),
+            calls(("submit", {"answer": "3 fruits and 2 vegetables"})),
+        ],
+        "Count the items in your piece.": _piece_child,
+    }
+
+
+@pytest.mark.parametrize("hcm_app", [_routes_for_code_split()], indirect=True)
+def test_code_splits_a_long_text_and_the_root_combines(hcm_app: tuple[TestClient, Any]) -> None:
+    client, engine = hcm_app
+    assert "3 fruits and 2 vegetables" in _run(client, "hcmcodesplit")
+    # One model call wrote the child task; it saw the question and the start of the text.
+    (task_request,) = engine.by_route["A long text has been split into"]
+    assert "2 consecutive pieces of up to 40 characters" in TaskRoutedEngine.task_of(task_request)
+    # Code started one child per piece (two steps each), each with its own piece only.
+    assert len(engine.by_route["Count the items in your piece."]) == 4
+    # The root combined the results, in piece order whatever order the children
+    # finished in, and was not offered rlm_query (text stays on level 1).
+    combine = engine.by_route["was split by code"]
+    assert "rlm_query" not in combine[0].system
+    assert str([repr(PROMPT[:40]), repr(PROMPT[40:])]) in _tool_results(combine[1])
+
+
+def test_a_later_turn_in_the_same_conversation_does_not_start_hcm_again(
+    hcm_app: tuple[TestClient, Any],
+) -> None:
+    """Seen live: a finished or cancelled child's notice woke the parent conversation,
+    and the hcm flow started over with new children. Once per conversation."""
+    client, engine = hcm_app
+    sid = new_session(client, "clio/hcmp1")
+    post(client, sid, PROMPT)
+    wait_until(lambda: len(assistant_messages(client, sid)) >= 1, timeout=120)
+    from clio_agent.hcm import store
+
+    # The flow marked its run as ended when it finished.
+    assert (store.session_record(sid) or {}).get("ended") is True
+    before = len(engine.requests)
+    post(client, sid, PROMPT)  # a second turn in the same conversation
+    replies = wait_until(
+        lambda: [m for m in assistant_messages(client, sid) if "already ran HCM run" in text_of(m)],
+        timeout=120,
+    )
+    assert replies  # the second turn answered without running HCM again
+    assert len(engine.requests) == before  # no model call, no child
+
+
+def _routes_for_reuse() -> dict[str, Any]:
+    routes = {"Summarize what the agent did": [calls(("submit", {"answer": "SUMMARY"}))]}
+    routes.update(_routes_for_code_split())
+    routes["was split by code"] = lambda request: (
+        calls(("submit", {"answer": "3 fruits and 2 vegetables"}))
+    )
+    return routes
+
+
+@pytest.mark.parametrize("hcm_app", [_routes_for_reuse()], indirect=True)
+def test_the_child_task_is_written_once_per_question_and_reused_by_every_policy(
+    hcm_app: tuple[TestClient, Any],
+) -> None:
+    """P1, P2 and P3 of one question must differ only in the policy: the second run
+    reuses the child task the first one wrote instead of asking a model again."""
+    client, engine = hcm_app
+    prompt = "Reuse test. " + PROMPT  # its own text: no task saved by another test
+    for agent in ("hcmcodesplit", "hcmcodesplitp2"):
+        sid = new_session(client, f"clio/{agent}")
+        post(client, sid, prompt)
+        wait_until(lambda sid=sid: assistant_messages(client, sid), timeout=120)
+    # The child task was written by one model call, in the first run only.
+    assert len(engine.by_route["A long text has been split into"]) == 1
+    # Both runs' children (3 pieces each, two steps each) got that same task.
+    child_requests = engine.by_route["Count the items in your piece."]
+    assert len(child_requests) == 12
+    tasks = {TaskRoutedEngine.task_of(r) for r in child_requests}
+    assert tasks == {"Count the items in your piece."}

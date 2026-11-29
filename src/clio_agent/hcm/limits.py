@@ -180,6 +180,10 @@ class Limits:
                 return
         self._reach("max_llm_calls", limit, observed)
 
+    def check_run(self) -> None:
+        """Only the run-wide limits (time, tokens, cost): before each code-split child."""
+        self._run_wide()
+
     def stopped(self) -> bool:
         """Whether the run has reached a run-wide limit (no more model calls)."""
         return self.state.reached is not None
